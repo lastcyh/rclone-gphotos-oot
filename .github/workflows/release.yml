@@ -72,8 +72,11 @@ jobs:
           CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
             go build -v -trimpath -ldflags="-s -w" -o "build/bin/${bin_name}" rclone.go
 
+          CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
+            go build -v -trimpath -ldflags="-s -w" -o "build/bin/gphotos-organizer" ./tools/organizer
+
           archive_base="rclone-${VERSION}-${{ matrix.target_os }}-${{ matrix.goarch }}"
-          tar -czvf "build/release_assets/${archive_base}.tar.gz" -C build/bin "${bin_name}"
+          tar -czvf "build/release_assets/${archive_base}.tar.gz" -C build/bin "${bin_name}" "gphotos-organizer"
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
