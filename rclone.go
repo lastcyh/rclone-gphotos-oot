@@ -4,10 +4,11 @@
 package main
 
 import (
-	_ "github.com/rclone/rclone/backend/all" // import all backends
+	_ "github.com/rclone/rclone/backend/combine" // combine原画/在线播目录
+	_ "github.com/rclone/rclone/backend/local"   // local backend
 	"github.com/rclone/rclone/cmd"
-	_ "github.com/rclone/rclone/cmd/all"    // import all commands
-	_ "github.com/rclone/rclone/lib/plugin" // import plugins
+	_ "github.com/rclone/rclone/cmd/all"                         // import all commands
+	_ "github.com/rclone/rclone/lib/plugin"                      // import plugins
 	_ "github.com/user/rclone-gphotos-oot/backend/gphotosmobile" // your out of tree backend
 )
 

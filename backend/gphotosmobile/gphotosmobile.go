@@ -312,6 +312,16 @@ To clear the description:
 			Default:  false,
 			Advanced: true,
 		}, {
+			Name:     "video_transcode",
+			Help:     "Serve Google Photos transcoded MP4 streams (native HTTP Range, zero local cache) for videos.\n\nFalls back to original download if transcoded stream is not ready yet.",
+			Default:  false,
+			Advanced: true,
+		}, {
+			Name:     "transcode_quality",
+			Help:     "Preferred transcoded video quality when video_transcode is enabled.\n\nUse 'auto' (default) to pick the highest available (m37=1080p -> m22=720p -> m18=360p), or specify m37/m22/m18.",
+			Default:  "auto",
+			Advanced: true,
+		}, {
 			Name:     config.ConfigEncoding,
 			Help:     config.ConfigEncodingHelp,
 			Advanced: true,
@@ -330,25 +340,34 @@ type Options struct {
 	DeviceMake      string               `config:"device_make"`
 	UnlimitedUpload bool                 `config:"unlimited_upload"`
 	ListMode        string               `config:"list_mode"`
-	APKVersion      int64                `config:"apk_version"`
-	AndroidAPI      int64                `config:"android_api"`
-	DownloadCache   bool                 `config:"download_cache"`
-	Enc             encoder.MultiEncoder `config:"encoding"`
+	APKVersion       int64                `config:"apk_version"`
+	AndroidAPI       int64                `config:"android_api"`
+	DownloadCache    bool                 `config:"download_cache"`
+	VideoTranscode   bool                 `config:"video_transcode"`
+	TranscodeQuality string               `config:"transcode_quality"`
+	Enc              encoder.MultiEncoder `config:"encoding"`
+}
+
+type transcodeInfo struct {
+	quality   string
+	size      int64
+	checkedAt time.Time
 }
 
 // Fs represents a remote Google Photos storage via mobile API
 type Fs struct {
-	name      string          // name of this remote
-	root      string          // the path we are working on
-	opt       Options         // parsed options
-	features  *fs.Features    // optional features
-	api       *MobileAPI      // mobile API client (includes pacer for rate limiting/retry)
-	cache     *Cache          // SQLite cache
-	cacheMu   sync.Mutex      // protects cache operations
-	startTime time.Time       // time Fs was started
-	dlCache   *downloadCache  // shared download cache for temp files
-	dlExit    atexit.FnHandle // removes download cache temp files at exit
-	forceSync bool            // force next sync regardless of throttle
+	name           string          // name of this remote
+	root           string          // the path we are working on
+	opt            Options         // parsed options
+	features       *fs.Features    // optional features
+	api            *MobileAPI      // mobile API client (includes pacer for rate limiting/retry)
+	cache          *Cache          // SQLite cache
+	cacheMu        sync.Mutex      // protects cache operations
+	startTime      time.Time       // time Fs was started
+	dlCache        *downloadCache  // shared download cache for temp files
+	dlExit         atexit.FnHandle // removes download cache temp files at exit
+	forceSync      bool            // force next sync regardless of throttle
+	transcodeCache sync.Map        // mediaKey -> transcodeInfo
 }
 
 type Object struct {
@@ -1133,9 +1152,37 @@ func (o *Object) String() string {
 	return o.remote
 }
 
+func (o *Object) resolveTranscode(ctx context.Context) (string, int64, bool) {
+	if !o.hasMedia || !o.fs.opt.VideoTranscode || o.media.Type != 2 || o.media.RemoteURL == "" {
+		return "", 0, false
+	}
+	if v, ok := o.fs.transcodeCache.Load(o.media.MediaKey); ok {
+		info := v.(transcodeInfo)
+		if info.size > 0 && info.quality != "" {
+			return o.media.RemoteURL + "=" + info.quality, info.size, true
+		}
+		// Retry negative cache after 2 minutes (e.g. newly uploaded video finishing transcode)
+		if time.Since(info.checkedAt) < 2*time.Minute {
+			return "", 0, false
+		}
+	}
+
+	qual, size, err := o.fs.api.ProbeTranscode(ctx, o.media.RemoteURL, o.fs.opt.TranscodeQuality)
+	if err != nil || size <= 0 {
+		fs.Debugf(o, "Transcode probe unavailable, falling back to original: %v", err)
+		o.fs.transcodeCache.Store(o.media.MediaKey, transcodeInfo{size: -1, checkedAt: time.Now()})
+		return "", 0, false
+	}
+	o.fs.transcodeCache.Store(o.media.MediaKey, transcodeInfo{quality: qual, size: size, checkedAt: time.Now()})
+	return o.media.RemoteURL + "=" + qual, size, true
+}
+
 func (o *Object) Size() int64 {
 	if !o.hasMedia {
 		return -1
+	}
+	if _, sz, ok := o.resolveTranscode(context.Background()); ok {
+		return sz
 	}
 	return o.media.SizeBytes
 }
@@ -1163,12 +1210,23 @@ func (o *Object) Hash(ctx context.Context, ty hash.Type) (string, error) {
 	if !o.hasMedia {
 		return "", nil
 	}
+	if _, _, ok := o.resolveTranscode(ctx); ok {
+		return "", nil
+	}
 	return o.media.SHA1Hash, nil
 }
 
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
 	if !o.hasMedia || o.media.MediaKey == "" {
 		return nil, errors.New("no media key available")
+	}
+
+	if transcodeURL, _, ok := o.resolveTranscode(ctx); ok {
+		body, err := o.fs.api.DownloadFile(ctx, transcodeURL, options...)
+		if err == nil {
+			return body, nil
+		}
+		fs.Debugf(o, "Transcode stream open failed, falling back to original: %v", err)
 	}
 
 	if o.fs.dlCache == nil {

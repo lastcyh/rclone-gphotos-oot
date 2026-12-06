@@ -695,6 +695,76 @@ func (a *MobileAPI) DownloadFile(ctx context.Context, downloadURL string, option
 	return resp.Body, nil
 }
 
+// ProbeTranscode probes available Google Photos transcoded video streams (e.g. m37=1080p, m22=720p, m18=360p)
+// and returns the matched quality suffix and exact content size in bytes.
+func (a *MobileAPI) ProbeTranscode(ctx context.Context, remoteURL, quality string) (string, int64, error) {
+	if remoteURL == "" {
+		return "", 0, errors.New("empty remote URL")
+	}
+
+	candidates := []string{"m37", "m22", "m18"}
+	q := strings.TrimPrefix(strings.TrimSpace(quality), "=")
+	if q != "" && !strings.EqualFold(q, "auto") {
+		candidates = []string{q}
+	}
+
+	token, err := a.bearerToken(ctx)
+	if err != nil {
+		return "", 0, err
+	}
+
+	var lastErr error
+	for _, cand := range candidates {
+		probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		req, err := http.NewRequestWithContext(probeCtx, "GET", remoteURL+"="+cand, nil)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("User-Agent", a.userAgent)
+		req.Header.Set("Range", "bytes=0-0")
+
+		resp, err := a.client.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("transcode %s returned HTTP %d", cand, resp.StatusCode)
+			continue
+		}
+		if ct := resp.Header.Get("Content-Type"); ct != "" && !strings.HasPrefix(ct, "video/") {
+			lastErr = fmt.Errorf("transcode %s returned non-video content-type %q", cand, ct)
+			continue
+		}
+
+		// Parse exact total size from Content-Range: bytes 0-0/<total>
+		if cr := resp.Header.Get("Content-Range"); cr != "" {
+			if slash := strings.LastIndex(cr, "/"); slash != -1 {
+				if total, parseErr := strconv.ParseInt(cr[slash+1:], 10, 64); parseErr == nil && total > 0 {
+					return cand, total, nil
+				}
+			}
+		}
+		if resp.ContentLength > 0 && resp.StatusCode == http.StatusOK {
+			return cand, resp.ContentLength, nil
+		}
+		lastErr = fmt.Errorf("transcode %s missing total size", cand)
+	}
+
+	if lastErr == nil {
+		lastErr = errors.New("no transcoded stream available")
+	}
+	return "", 0, lastErr
+}
+
 // parseEmail extracts the email from URL-encoded auth data
 func parseEmail(authData string) string {
 	for param := range strings.SplitSeq(authData, "&") {
