@@ -449,15 +449,14 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	}).Fill(ctx, f)
 
 	if root != "" {
-		_, leaf := path.Split(root)
+		dir, leaf := path.Split(root)
+		dir = strings.Trim(dir, "/")
+		f.root = dir
 		_, err := f.NewObject(ctx, leaf)
 		if err == nil {
-			f.root = path.Dir(root)
-			if f.root == "." {
-				f.root = ""
-			}
 			return f, fs.ErrorIsFile
 		}
+		f.root = root
 	}
 
 	return f, nil
