@@ -295,6 +295,9 @@ To clear the description:
 			}, {
 				Value: "description_path",
 				Help:  "Virtual directories backed by caption tags {paths:[\"/dir\"]}",
+			}, {
+				Value: "local_tree",
+				Help:  "Local SQLite virtual directory tree supporting instant mkdir, rename, and move",
 			}},
 		}, {
 			Name:     "apk_version",
@@ -464,6 +467,24 @@ func (f *Fs) Precision() time.Duration { return fs.ModTimeNotSupported }
 
 func (f *Fs) Hashes() hash.Set { return hash.Set(hash.SHA1) }
 
+func (f *Fs) isLocalTree() bool {
+	return strings.ToLower(f.opt.ListMode) == "local_tree"
+}
+
+func itemDedupKey(item *api.MediaItem) string {
+	if item.DedupKey != "" {
+		return item.DedupKey
+	}
+	return item.MediaKey
+}
+
+func (f *Fs) fullVirtualPath(rel string) string {
+	if f.root != "" {
+		return cleanVirtualPath(path.Join(f.root, rel))
+	}
+	return cleanVirtualPath(rel)
+}
+
 func (f *Fs) getVirtualPaths(item *api.MediaItem, fileName string) []string {
 	var itemPaths []string
 	tm := time.UnixMilli(item.UTCTimestamp).UTC()
@@ -519,6 +540,13 @@ func (f *Fs) getVirtualPaths(item *api.MediaItem, fileName string) []string {
 		} else {
 			itemPaths = append(itemPaths, fileName)
 		}
+	case "local_tree":
+		dKey := itemDedupKey(item)
+		if mapped, err := f.cache.GetLocalPath(dKey); err == nil && mapped != "" {
+			itemPaths = append(itemPaths, mapped)
+		} else {
+			itemPaths = append(itemPaths, fileName)
+		}
 	default: // "flat"
 		itemPaths = append(itemPaths, fileName)
 	}
@@ -544,6 +572,24 @@ func (f *Fs) getVirtualPaths(item *api.MediaItem, fileName string) []string {
 func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 	if err := f.ensureCachePopulated(ctx); err != nil {
 		return nil, fmt.Errorf("cache sync failed: %w", err)
+	}
+
+	if f.isLocalTree() {
+		fullPath := f.fullVirtualPath(remote)
+		if dKey, err := f.cache.GetDedupByLocalPath(fullPath); err == nil && dKey != "" {
+			item, err := f.cache.GetByDedupKey(dKey)
+			if errors.Is(err, sql.ErrNoRows) {
+				item, err = f.cache.GetByMediaKey(dKey)
+			}
+			if err == nil && item != nil {
+				return &Object{
+					fs:       f,
+					remote:   remote,
+					media:    *item,
+					hasMedia: true,
+				}, nil
+			}
+		}
 	}
 
 	_, fileName := path.Split(remote)
@@ -673,6 +719,40 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 					} else {
 						subDirName := strings.Split(relPath, "/")[0]
 						dirRemote := dir + "/" + subDirName
+						if !dirs[dirRemote] {
+							dirs[dirRemote] = true
+							entries = append(entries, fs.NewDir(dirRemote, f.startTime))
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if f.isLocalTree() {
+		if explicitDirs, err := f.cache.ListLocalDirs(); err == nil {
+			for _, fullDir := range explicitDirs {
+				relDir := fullDir
+				if f.root != "" {
+					if !strings.HasPrefix(relDir, f.root+"/") {
+						continue
+					}
+					relDir = strings.TrimPrefix(relDir, f.root+"/")
+				}
+				if relDir == "" {
+					continue
+				}
+				if dir == "" {
+					top := strings.Split(relDir, "/")[0]
+					if top != "" && !dirs[top] {
+						dirs[top] = true
+						entries = append(entries, fs.NewDir(top, f.startTime))
+					}
+				} else if strings.HasPrefix(relDir, dir+"/") {
+					sub := strings.TrimPrefix(relDir, dir+"/")
+					subName := strings.Split(sub, "/")[0]
+					if subName != "" {
+						dirRemote := dir + "/" + subName
 						if !dirs[dirRemote] {
 							dirs[dirRemote] = true
 							entries = append(entries, fs.NewDir(dirRemote, f.startTime))
@@ -848,6 +928,16 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 		}
 	}
 
+	if f.isLocalTree() {
+		dKey := itemDedupKey(&media)
+		fullPath := f.fullVirtualPath(remote)
+		if dKey != "" && fullPath != "" {
+			if err := f.cache.SetLocalPath(dKey, fullPath); err != nil {
+				fs.Errorf(f, "Failed to record local_tree path for %q: %v", remote, err)
+			}
+		}
+	}
+
 	return &Object{
 		fs:       f,
 		remote:   remote,
@@ -857,7 +947,12 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 }
 
 func (f *Fs) Mkdir(ctx context.Context, dir string) error {
-
+	if f.isLocalTree() {
+		fullDir := f.fullVirtualPath(dir)
+		if fullDir != "" {
+			return f.cache.AddLocalDir(fullDir)
+		}
+	}
 	return nil
 }
 
@@ -870,8 +965,63 @@ func (f *Fs) Shutdown(ctx context.Context) error {
 }
 
 func (f *Fs) Rmdir(ctx context.Context, dir string) error {
-
+	if f.isLocalTree() {
+		fullDir := f.fullVirtualPath(dir)
+		if fullDir == "" {
+			return nil
+		}
+		removed, err := f.cache.RemoveLocalDir(fullDir)
+		if err != nil {
+			return err
+		}
+		if !removed {
+			return fs.ErrorDirectoryNotEmpty
+		}
+		return nil
+	}
 	return errCantRmdir
+}
+
+// Move renames or moves an object instantaneously in local_tree mode without touching Google Photos cloud.
+func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+	if !f.isLocalTree() {
+		return nil, fs.ErrorCantMove
+	}
+	srcObj, ok := src.(*Object)
+	if !ok {
+		return nil, fs.ErrorCantMove
+	}
+	dKey := itemDedupKey(&srcObj.media)
+	dstFull := f.fullVirtualPath(remote)
+	if dKey == "" || dstFull == "" {
+		return nil, fs.ErrorCantMove
+	}
+	if err := f.cache.SetLocalPath(dKey, dstFull); err != nil {
+		return nil, fmt.Errorf("local_tree move failed: %w", err)
+	}
+	return &Object{
+		fs:       f,
+		remote:   remote,
+		media:    srcObj.media,
+		hasMedia: true,
+	}, nil
+}
+
+// DirMove renames or moves a directory tree instantaneously in local_tree mode.
+func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string) error {
+	if !f.isLocalTree() {
+		return fs.ErrorCantDirMove
+	}
+	srcFs, ok := src.(*Fs)
+	if !ok || !srcFs.isLocalTree() {
+		return fs.ErrorCantDirMove
+	}
+	srcFull := srcFs.fullVirtualPath(srcRemote)
+	dstFull := f.fullVirtualPath(dstRemote)
+	if srcFull == "" || dstFull == "" {
+		return fs.ErrorCantDirMove
+	}
+	return f.cache.MoveLocalDir(srcFull, dstFull)
 }
 
 const syncIntervalSeconds = 30
@@ -1472,6 +1622,9 @@ func (o *Object) Remove(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if o.fs.isLocalTree() {
+			_ = o.fs.cache.DeleteLocalPath(itemDedupKey(&o.media))
+		}
 	} else {
 		// Just update the caption because it still exists in other folders
 		if len(pathList) > 0 {
@@ -1511,6 +1664,8 @@ var (
 	_ fs.Abouter       = (*Fs)(nil)
 	_ fs.Commander     = (*Fs)(nil)
 	_ fs.Shutdowner    = (*Fs)(nil)
+	_ fs.Mover         = (*Fs)(nil)
+	_ fs.DirMover      = (*Fs)(nil)
 	_ fs.Object        = (*Object)(nil)
 	_ fs.IDer          = (*Object)(nil)
 	_ fs.Metadataer    = (*Object)(nil)

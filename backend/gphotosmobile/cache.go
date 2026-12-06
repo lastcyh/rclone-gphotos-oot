@@ -151,6 +151,10 @@ func (c *Cache) createTables() error {
 		return fmt.Errorf("failed to create index: %w", err)
 	}
 
+	if err := c.createLocalTreeTables(); err != nil {
+		return err
+	}
+
 	return nil
 }
 
