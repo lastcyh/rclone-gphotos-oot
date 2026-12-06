@@ -283,6 +283,7 @@ func (dc *downloadCache) release(entry *downloadEntry) {
 type cachedReader struct {
 	entry   *downloadEntry
 	readPos int64
+	endPos  int64 // exclusive end offset; < 0 means read until EOF
 	dc      *downloadCache
 	closed  bool
 }
@@ -292,8 +293,15 @@ func (r *cachedReader) Read(p []byte) (int, error) {
 	if r.closed {
 		return 0, errors.New("reader is closed")
 	}
+	if r.endPos >= 0 && r.readPos >= r.endPos {
+		return 0, io.EOF
+	}
 
 	for {
+		if r.endPos >= 0 && r.readPos >= r.endPos {
+			return 0, io.EOF
+		}
+
 		written := atomic.LoadInt64(&r.entry.written)
 		avail := written - r.readPos
 
@@ -304,6 +312,15 @@ func (r *cachedReader) Read(p []byte) (int, error) {
 
 		if avail > 0 {
 			toRead := int64(len(p))
+			if r.endPos >= 0 {
+				rem := r.endPos - r.readPos
+				if rem <= 0 {
+					return 0, io.EOF
+				}
+				if toRead > rem {
+					toRead = rem
+				}
+			}
 			if toRead > avail {
 				toRead = avail
 			}
@@ -355,6 +372,11 @@ func (r *cachedReader) RangeSeek(ctx context.Context, offset int64, whence int, 
 	}
 
 	r.readPos = newPos
+	if length > 0 {
+		r.endPos = newPos + length
+	} else {
+		r.endPos = -1
+	}
 	return newPos, nil
 }
 

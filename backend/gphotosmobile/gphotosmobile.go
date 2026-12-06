@@ -810,9 +810,17 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 			}
 
 			if caption != media.Caption {
-				err := f.api.SetCaption(ctx, media.DedupKey, caption)
-				if err != nil {
-					fs.Debugf(f, "Failed to set description path for %q: %v", remote, err)
+				var setErr error
+				for attempt := 0; attempt < 3; attempt++ {
+					setErr = f.api.SetCaption(ctx, media.DedupKey, caption)
+					if setErr == nil {
+						break
+					}
+					fs.Debugf(f, "Failed to set description path for %q (attempt %d/3): %v", remote, attempt+1, setErr)
+					time.Sleep(time.Duration(attempt+1) * time.Second)
+				}
+				if setErr != nil {
+					fs.Errorf(f, "Failed to set description path for %q after retries: %v", remote, setErr)
 				} else {
 					media.Caption = caption
 					_ = f.cache.UpsertItems([]api.MediaItem{media})
@@ -1181,18 +1189,28 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 	}
 
 	reader := &cachedReader{
-		entry: entry,
-		dc:    o.fs.dlCache,
+		entry:  entry,
+		endPos: -1,
+		dc:     o.fs.dlCache,
 	}
 
 	for _, option := range options {
 		switch opt := option.(type) {
 		case *fs.RangeOption:
-			if opt.Start >= 0 {
-				reader.readPos = opt.Start
+			offset, limit := opt.Decode(o.media.SizeBytes)
+			if offset >= 0 {
+				reader.readPos = offset
+			}
+			if limit >= 0 {
+				reader.endPos = reader.readPos + limit
+			} else {
+				reader.endPos = -1
 			}
 		case *fs.SeekOption:
-			reader.readPos = opt.Offset
+			if opt.Offset >= 0 {
+				reader.readPos = opt.Offset
+			}
+			reader.endPos = -1
 		}
 	}
 
